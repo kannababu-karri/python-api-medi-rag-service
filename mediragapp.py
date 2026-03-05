@@ -16,6 +16,11 @@ from langchain_core.documents import Document
 from pdf2image import convert_from_path
 from pydantic import BaseModel
 import pytesseract
+import openai
+from pdfminer.high_level import extract_text
+from io import BytesIO
+import re, json
+from openai.types.chat import ChatCompletionUserMessageParam, ChatCompletionSystemMessageParam
 
 # Windows local start
 #POPPLER_PATH = os.getenv("POPPLER_PATH")
@@ -26,7 +31,6 @@ import pytesseract
 # Windows local end
 
 # AWS EC2 instance start
-#import shutil
 POPPLER_PATH = "/usr/bin"
 TESSERACT_PATH = "/usr/local/bin/tesseract"
 # Assign to pytesseract
@@ -44,6 +48,7 @@ log_dir = "/opt/apps/ai-medi-rag-service/logs"
 os.makedirs(log_dir, exist_ok=True)
 
 # Set API keys
+openai.api_key = os.getenv("OPENAI_API_KEY")
 os.environ["OPENAI_API_KEY"] = os.getenv("OPENAI_API_KEY")
 os.makedirs("db", exist_ok=True)
 os.makedirs("uploads", exist_ok=True)
@@ -67,6 +72,22 @@ db = Chroma(persist_directory="db", embedding_function=embeddings)
 retriever = db.as_retriever(search_kwargs={"k": 3})
 llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
 qa_chain = RetrievalQA.from_chain_type(llm=llm, retriever=retriever, return_source_documents=True)
+
+##Start: Resume agents
+class MatchResponse(BaseModel):
+    match: bool
+    reason: str
+##End: Resume agents
+
+##Start: Log agents
+class LogResponse(BaseModel):
+    severity: str
+    affectedComponent: str
+    rootCauses: List[str]
+    solutions: List[str]
+    fixCommands: List[str]
+    confidenceScore: float
+##End: Log agents
 
 @app.get("/health")
 def health():
@@ -282,6 +303,163 @@ def get_all_docs():
             detail="Internal server error"
         )
 
+@app.post("/ai/match/resume", response_model=MatchResponse)
+async def match_resume(
+        resumeFile: UploadFile = File(...),
+        jobDescription: str = Form(...)
+):
+
+    logging.info("AI Medi-Rag API service match_resume started")
+
+    try:
+
+        # Read file
+        file_bytes = await resumeFile.read()
+
+        # Convert PDF to text
+        resume_text = extract_text(BytesIO(file_bytes))
+
+        logging.info("Resume text extracted")
+
+        prompt = f"""
+You are an AI recruiter.
+
+Step 1: Validate the job description.
+If the job description is nonsense, random characters, or not a real job description,
+return match=false with reason "Invalid job description".
+
+Step 2: If the job description is valid, compare the resume and job.
+
+Resume:
+{resume_text}
+
+Job Description:
+{jobDescription}
+
+Rules:
+- If the job description is invalid or meaningless → match=false
+- If skills align → match=true
+- If skills do not align → match=false
+
+Return ONLY valid JSON:
+
+{{
+ "match": true or false,
+ "reason": "short explanation"
+}}
+"""
+        response = openai.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                ChatCompletionSystemMessageParam(
+                    role="system",
+                    content="You are a DevOps AI assistant."
+                ),
+                ChatCompletionUserMessageParam(
+                    role="user",
+                    content=prompt
+                )
+            ],
+            temperature=0.1
+        )
+
+        result = response.choices[0].message.content
+        logging.info("match_resume result: %s", result)
+
+        # Extract JSON safely
+        match = re.search(r'\{.*\}', result, re.S)
+        if match:
+            return json.loads(match.group())
+        else:
+            raise ValueError("In resume file no JSON found in LLM response.")
+
+    except Exception as e:
+        logging.exception("Server error on resume agent: %s", e)
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error on resume agent"
+        )
+
+@app.post("/ai/log/analyze", response_model=LogResponse)
+async def analyze_logs(
+        logFile: UploadFile = File(...)
+):
+    logging.info("AI Medi-Rag API service analyze_logs start")
+
+    try:
+        # Read file
+        file_bytes = await logFile.read()
+
+        # Detect file type
+        if logFile.filename.endswith(".pdf"):
+            log_text = extract_text(BytesIO(file_bytes))
+
+        elif logFile.filename.endswith(".log") or logFile.filename.endswith(".txt"):
+            log_text = file_bytes.decode("utf-8", errors="ignore")
+
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Unsupported file type"
+            )
+
+        logging.info("Log text extracted")
+
+        prompt = f"""
+You are a senior DevOps AI assistant.
+
+Analyze the following system logs and identify operational issues.
+
+Logs:
+{log_text}
+
+Return JSON only in this format:
+
+{{
+ "severity": "LOW | MEDIUM | HIGH | CRITICAL",
+ "affectedComponent": "Spring Boot | Database | Kubernetes | Docker | Network | Unknown",
+ "rootCauses": ["cause1","cause2"],
+ "solutions": ["solution1","solution2"],
+ "fixCommands": ["command1","command2"],
+ "confidenceScore": 0.0-1.0
+}}
+
+Rules:
+- Identify all possible root causes
+- Suggest real DevOps solutions
+- Provide terminal commands if applicable
+- Return valid JSON only
+"""
+
+        response = openai.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                ChatCompletionSystemMessageParam(
+                    role="system",
+                    content="You are an expert DevOps troubleshooting assistant."
+                ),
+                ChatCompletionUserMessageParam(
+                    role="user",
+                    content=prompt
+                )
+            ],
+            temperature=0.1
+        )
+
+        result = response.choices[0].message.content
+        logging.info("log analyze result: %s", result)
+
+        # Extract JSON safely
+        match = re.search(r'\{.*\}', result, re.S)
+        return json.loads(match.group())
+
+    except Exception as e:
+        logging.exception("Server error on log agent: %s", e)
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error on processing logs agent"
+        )
+
 def load_pdf_with_ocr(file_path, filename):
     docs = []
     if not os.path.exists(file_path):
@@ -299,3 +477,6 @@ def load_pdf_with_ocr(file_path, filename):
             )
             docs.append(doc)
     return docs
+
+
+

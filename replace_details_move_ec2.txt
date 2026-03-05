@@ -1,0 +1,20 @@
+# Windows local start
+#POPPLER_PATH = os.getenv("POPPLER_PATH")
+#POPPLER_PATH = r"C:\poppler-23.11.0\Library\bin"
+# full path to tesseract.exe
+#TESSERACT_PATH  = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+#pytesseract.pytesseract.tesseract_cmd = TESSERACT_PATH
+# Windows local end
+
+# AWS EC2 instance start
+#import shutil --> not required
+POPPLER_PATH = "/usr/bin"
+TESSERACT_PATH = "/usr/local/bin/tesseract"
+# Assign to pytesseract
+pytesseract.pytesseract.tesseract_cmd = TESSERACT_PATH
+# Check if they exist
+if not os.path.exists(POPPLER_PATH):
+    raise Exception(f"Poppler not found at {POPPLER_PATH}")
+if not os.path.exists(TESSERACT_PATH):
+    raise Exception(f"Tesseract not found at {TESSERACT_PATH}")
+# AWS EC2 instance end
